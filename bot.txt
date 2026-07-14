@@ -1,0 +1,441 @@
+import os
+import sqlite3
+from datetime import datetime
+
+import telebot
+from telebot import types
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+
+# ============ НАСТРОЙКИ ============
+# Вставь сюда токен, который дал тебе @BotFather (или задай переменную окружения BOT_TOKEN)
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "ВСТАВЬ_СЮДА_СВОЙ_ТОКЕН")
+
+# Если хочешь, чтобы бот отвечал только тебе - впиши сюда свой Telegram user id (число).
+# Как узнать свой id: напиши боту @userinfobot, он пришлёт его в ответ.
+# Если оставить None - бот будет работать для любого, кто его найдёт.
+ALLOWED_USER_ID = None  # например: 123456789
+
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "budget.db")
+DEFAULT_PROJECTS = ["СВО", "ГПСЖЗ"]
+
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
+
+# ============ БАЗА ДАННЫХ ============
+
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK(kind IN ('income','expense')),
+            amount REAL NOT NULL,
+            comment TEXT,
+            tx_date TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS projects (
+            name TEXT PRIMARY KEY
+        )
+    """)
+    conn.commit()
+    for p in DEFAULT_PROJECTS:
+        conn.execute("INSERT OR IGNORE INTO projects(name) VALUES (?)", (p,))
+    conn.commit()
+    return conn
+
+
+def get_projects():
+    conn = db()
+    rows = conn.execute("SELECT name FROM projects ORDER BY name").fetchall()
+    conn.close()
+    return [r[0] for r in rows]
+
+
+def add_project(name):
+    conn = db()
+    conn.execute("INSERT OR IGNORE INTO projects(name) VALUES (?)", (name,))
+    conn.commit()
+    conn.close()
+
+
+def add_transaction(project, kind, amount, comment, tx_date):
+    conn = db()
+    conn.execute(
+        "INSERT INTO transactions(project, kind, amount, comment, tx_date, created_at) VALUES (?,?,?,?,?,?)",
+        (project, kind, amount, comment, tx_date, datetime.now().isoformat(timespec="seconds")),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_transactions(project=None):
+    conn = db()
+    if project:
+        rows = conn.execute(
+            "SELECT project, kind, amount, comment, tx_date FROM transactions WHERE project=? ORDER BY tx_date, id",
+            (project,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT project, kind, amount, comment, tx_date FROM transactions ORDER BY project, tx_date, id"
+        ).fetchall()
+    conn.close()
+    return rows
+
+
+def get_totals():
+    """Returns dict: {project: {'income': X, 'expense': Y}}"""
+    conn = db()
+    rows = conn.execute(
+        "SELECT project, kind, SUM(amount) FROM transactions GROUP BY project, kind"
+    ).fetchall()
+    conn.close()
+    totals = {}
+    for project, kind, s in rows:
+        totals.setdefault(project, {"income": 0.0, "expense": 0.0})
+        totals[project][kind] = s or 0.0
+    return totals
+
+
+# ============ СОСТОЯНИЕ ДИАЛОГА (простая машина состояний) ============
+# user_state[chat_id] = {"step": ..., "project": ..., "kind": ..., "amount": ...}
+user_state = {}
+
+
+def allowed(message):
+    if ALLOWED_USER_ID is None:
+        return True
+    return message.from_user.id == ALLOWED_USER_ID
+
+
+def projects_keyboard(prefix):
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    buttons = [types.InlineKeyboardButton(p, callback_data=f"{prefix}:{p}") for p in get_projects()]
+    kb.add(*buttons)
+    kb.add(types.InlineKeyboardButton("+ Новый проект", callback_data=f"{prefix}:__new__"))
+    return kb
+
+
+def kind_keyboard():
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("💰 Приход", callback_data="kind:income"),
+        types.InlineKeyboardButton("💸 Расход", callback_data="kind:expense"),
+    )
+    return kb
+
+
+# ============ КОМАНДЫ ============
+
+@bot.message_handler(commands=["start", "help"])
+def cmd_start(message):
+    if not allowed(message):
+        return
+    text = (
+        "Привет! Я веду учёт доходов и расходов по проектам.\n\n"
+        "<b>Команды:</b>\n"
+        "/add — внести доход или расход\n"
+        "/balance — быстрый остаток по проектам (текстом)\n"
+        "/report — прислать полную таблицу Excel с остатком и всеми операциями\n"
+        "/projects — список проектов\n"
+    )
+    bot.send_message(message.chat.id, text)
+
+
+@bot.message_handler(commands=["projects"])
+def cmd_projects(message):
+    if not allowed(message):
+        return
+    projs = get_projects()
+    bot.send_message(message.chat.id, "Текущие проекты:\n" + "\n".join(f"— {p}" for p in projs))
+
+
+@bot.message_handler(commands=["add"])
+def cmd_add(message):
+    if not allowed(message):
+        return
+    user_state[message.chat.id] = {"step": "choose_project"}
+    bot.send_message(message.chat.id, "Выбери проект:", reply_markup=projects_keyboard("proj"))
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("proj:"))
+def cb_project(call):
+    chat_id = call.message.chat.id
+    project = call.data.split(":", 1)[1]
+    if project == "__new__":
+        user_state[chat_id] = {"step": "new_project_name"}
+        bot.edit_message_text("Напиши название нового проекта:", chat_id, call.message.message_id)
+        return
+    st = user_state.setdefault(chat_id, {})
+    st["project"] = project
+    st["step"] = "choose_kind"
+    bot.edit_message_text(
+        f"Проект: <b>{project}</b>\nЭто приход или расход?",
+        chat_id,
+        call.message.message_id,
+        reply_markup=kind_keyboard(),
+    )
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("kind:"))
+def cb_kind(call):
+    chat_id = call.message.chat.id
+    kind = call.data.split(":", 1)[1]
+    st = user_state.setdefault(chat_id, {})
+    st["kind"] = kind
+    st["step"] = "enter_amount"
+    label = "приход" if kind == "income" else "расход"
+    bot.edit_message_text(
+        f"Проект: <b>{st.get('project')}</b>\nВноси {label}.\nНапиши сумму (только число, например 15000):",
+        chat_id,
+        call.message.message_id,
+    )
+
+
+@bot.message_handler(func=lambda m: user_state.get(m.chat.id, {}).get("step") == "new_project_name")
+def handle_new_project_name(message):
+    chat_id = message.chat.id
+    name = message.text.strip()
+    add_project(name)
+    st = user_state.setdefault(chat_id, {})
+    st["project"] = name
+    st["step"] = "choose_kind"
+    bot.send_message(chat_id, f"Проект «{name}» добавлен.\nЭто приход или расход?", reply_markup=kind_keyboard())
+
+
+@bot.message_handler(func=lambda m: user_state.get(m.chat.id, {}).get("step") == "enter_amount")
+def handle_amount(message):
+    chat_id = message.chat.id
+    text = message.text.strip().replace(",", ".").replace(" ", "")
+    try:
+        amount = float(text)
+        if amount <= 0:
+            raise ValueError
+    except ValueError:
+        bot.send_message(chat_id, "Не похоже на число. Напиши сумму цифрами, например 15000")
+        return
+    st = user_state[chat_id]
+    st["amount"] = amount
+    st["step"] = "enter_comment"
+    bot.send_message(chat_id, "Добавь комментарий (например «аванс от заказчика»). Если не нужен — напиши -")
+
+
+@bot.message_handler(func=lambda m: user_state.get(m.chat.id, {}).get("step") == "enter_comment")
+def handle_comment(message):
+    chat_id = message.chat.id
+    comment = message.text.strip()
+    if comment == "-":
+        comment = ""
+    st = user_state.pop(chat_id)
+    today = datetime.now().strftime("%d.%m.%Y")
+    add_transaction(st["project"], st["kind"], st["amount"], comment, today)
+    label = "Приход" if st["kind"] == "income" else "Расход"
+    bot.send_message(
+        chat_id,
+        f"Записано ✅\n<b>{st['project']}</b> — {label}: {st['amount']:,.0f} ₽\n{comment or '(без комментария)'}\nДата: {today}".replace(",", " "),
+    )
+
+
+@bot.message_handler(commands=["balance"])
+def cmd_balance(message):
+    if not allowed(message):
+        return
+    totals = get_totals()
+    if not totals:
+        bot.send_message(message.chat.id, "Пока нет ни одной записи. Используй /add, чтобы внести первую операцию.")
+        return
+    lines = ["<b>Остаток по проектам:</b>\n"]
+    grand_income = grand_expense = 0.0
+    for project in sorted(totals.keys()):
+        inc = totals[project]["income"]
+        exp = totals[project]["expense"]
+        bal = inc - exp
+        grand_income += inc
+        grand_expense += exp
+        lines.append(f"<b>{project}</b>: приход {inc:,.0f} ₽ · расход {exp:,.0f} ₽ · остаток <b>{bal:,.0f} ₽</b>".replace(",", " "))
+    lines.append(f"\n<b>Общий остаток: {grand_income - grand_expense:,.0f} ₽</b>".replace(",", " "))
+    bot.send_message(message.chat.id, "\n".join(lines))
+
+
+@bot.message_handler(commands=["report"])
+def cmd_report(message):
+    if not allowed(message):
+        return
+    bot.send_message(message.chat.id, "Собираю таблицу…")
+    path = build_report_xlsx()
+    with open(path, "rb") as f:
+        bot.send_document(message.chat.id, f, visible_file_name="Учёт_по_проектам.xlsx")
+
+
+# ============ ГЕНЕРАЦИЯ EXCEL-ОТЧЁТА ============
+
+FONT_NAME = "Arial"
+DARK = "1F2937"
+ACCENT = "2563EB"
+INCOME_HEAD = "2E7D32"
+INCOME_LIGHT = "E8F5E9"
+EXPENSE_HEAD = "C62828"
+EXPENSE_LIGHT = "FDECEA"
+CARD_FILL = "EEF2FF"
+GREY_TEXT = "6B7280"
+WHITE = "FFFFFF"
+
+thin = Side(style="thin", color="D1D5DB")
+border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+
+def style_header(cell, fill_hex):
+    cell.font = Font(name=FONT_NAME, bold=True, color=WHITE, size=11)
+    cell.fill = PatternFill(start_color=fill_hex, end_color=fill_hex, fill_type="solid")
+    cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    cell.border = border
+
+
+def build_report_xlsx():
+    wb = Workbook()
+    wb.remove(wb.active)
+
+    projects = get_projects()
+    sheet_totals = {}
+
+    for project in projects:
+        rows = get_transactions(project)
+        income_rows = [r for r in rows if r[1] == "income"]
+        expense_rows = [r for r in rows if r[1] == "expense"]
+
+        ws = wb.create_sheet(project[:31])
+        ws.sheet_view.showGridLines = False
+
+        ws["A1"] = f"Проект: {project}"
+        ws["A1"].font = Font(name=FONT_NAME, bold=True, size=16, color=DARK)
+        ws.merge_cells("A1:C1")
+
+        ws["A4"] = "💰 ПРИХОД"
+        ws["A4"].font = Font(name=FONT_NAME, bold=True, size=12, color=INCOME_HEAD)
+        ws.merge_cells("A4:C4")
+        ws["E4"] = "💸 РАСХОД"
+        ws["E4"].font = Font(name=FONT_NAME, bold=True, size=12, color=EXPENSE_HEAD)
+        ws.merge_cells("E4:G4")
+
+        header_row = 5
+        for i, h in enumerate(["Дата", "Сумма", "Комментарий"], start=1):
+            style_header(ws.cell(row=header_row, column=i, value=h), INCOME_HEAD)
+        for i, h in enumerate(["Дата", "Сумма", "Комментарий"], start=5):
+            style_header(ws.cell(row=header_row, column=i, value=h), EXPENSE_HEAD)
+        ws.row_dimensions[header_row].height = 22
+        for col, w in {1: 20, 2: 14, 3: 30, 4: 3, 5: 20, 6: 14, 7: 30}.items():
+            ws.column_dimensions[get_column_letter(col)].width = w
+
+        r = header_row + 1
+        for _, _, amount, comment, tx_date in income_rows:
+            ws.cell(row=r, column=1, value=tx_date).border = border
+            c2 = ws.cell(row=r, column=2, value=amount)
+            c2.number_format = '#,##0" ₽"'
+            c2.border = border
+            ws.cell(row=r, column=3, value=comment).border = border
+            for c in range(1, 4):
+                ws.cell(row=r, column=c).font = Font(name=FONT_NAME, size=10)
+            r += 1
+        income_last_row = r - 1
+        income_first_row = header_row + 1
+
+        r = header_row + 1
+        for _, _, amount, comment, tx_date in expense_rows:
+            ws.cell(row=r, column=5, value=tx_date).border = border
+            c6 = ws.cell(row=r, column=6, value=amount)
+            c6.number_format = '#,##0" ₽"'
+            c6.border = border
+            ws.cell(row=r, column=7, value=comment).border = border
+            for c in range(5, 8):
+                ws.cell(row=r, column=c).font = Font(name=FONT_NAME, size=10)
+            r += 1
+        expense_last_row = r - 1
+        expense_first_row = header_row + 1
+
+        total_row = max(income_last_row, expense_last_row, header_row) + 2
+        ws.cell(row=total_row, column=1, value="Итого приход:").font = Font(name=FONT_NAME, bold=True, size=11)
+        if income_last_row >= income_first_row:
+            income_formula = f"=SUM(B{income_first_row}:B{income_last_row})"
+        else:
+            income_formula = 0
+        ic = ws.cell(row=total_row, column=2, value=income_formula)
+        ic.font = Font(name=FONT_NAME, bold=True, size=11, color=INCOME_HEAD)
+        ic.number_format = '#,##0" ₽"'
+
+        ws.cell(row=total_row, column=5, value="Итого расход:").font = Font(name=FONT_NAME, bold=True, size=11)
+        if expense_last_row >= expense_first_row:
+            expense_formula = f"=SUM(F{expense_first_row}:F{expense_last_row})"
+        else:
+            expense_formula = 0
+        ec = ws.cell(row=total_row, column=6, value=expense_formula)
+        ec.font = Font(name=FONT_NAME, bold=True, size=11, color=EXPENSE_HEAD)
+        ec.number_format = '#,##0" ₽"'
+
+        balance_row = total_row + 1
+        ws.cell(row=balance_row, column=1, value="Остаток по проекту:").font = Font(name=FONT_NAME, bold=True, size=12, color=DARK)
+        bc = ws.cell(row=balance_row, column=2, value=f"=B{total_row}-F{total_row}")
+        bc.font = Font(name=FONT_NAME, bold=True, size=12, color=ACCENT)
+        bc.number_format = '#,##0" ₽"'
+
+        sheet_totals[project] = (total_row, balance_row)
+
+    # ---------- Сводка ----------
+    summary = wb.create_sheet("Сводка", 0)
+    summary.sheet_view.showGridLines = False
+    summary["A1"] = "Общий остаток по проектам"
+    summary["A1"].font = Font(name=FONT_NAME, bold=True, size=16, color=DARK)
+    summary.merge_cells("A1:D1")
+    summary["A2"] = f"Обновлено: {datetime.now().strftime('%d.%m.%Y %H:%M')}"
+    summary["A2"].font = Font(name=FONT_NAME, italic=True, size=9, color=GREY_TEXT)
+
+    summary.merge_cells("A4:D6")
+    card = summary["A4"]
+    for row in summary["A4:D6"]:
+        for cell in row:
+            cell.fill = PatternFill(start_color=CARD_FILL, end_color=CARD_FILL, fill_type="solid")
+            cell.border = border
+
+    if projects:
+        parts = [f"'{p}'!B{sheet_totals[p][0]}-'{p}'!F{sheet_totals[p][0]}" for p in projects]
+        card.value = "=" + "+".join(parts)
+    else:
+        card.value = 0
+    card.font = Font(name=FONT_NAME, bold=True, size=28, color=ACCENT)
+    card.number_format = '#,##0" ₽"'
+    card.alignment = Alignment(horizontal="center", vertical="center")
+
+    header_row = 9
+    for i, h in enumerate(["Проект", "Приход", "Расход", "Остаток"], start=1):
+        style_header(summary.cell(row=header_row, column=i, value=h), DARK)
+    for col, w in {1: 18, 2: 16, 3: 16, 4: 16}.items():
+        summary.column_dimensions[get_column_letter(col)].width = w
+
+    for idx, project in enumerate(projects, start=1):
+        total_row, _ = sheet_totals[project]
+        r = header_row + idx
+        summary.cell(row=r, column=1, value=project).border = border
+        c2 = summary.cell(row=r, column=2, value=f"='{project}'!B{total_row}")
+        c2.number_format = '#,##0" ₽"'
+        c2.border = border
+        c3 = summary.cell(row=r, column=3, value=f"='{project}'!F{total_row}")
+        c3.number_format = '#,##0" ₽"'
+        c3.border = border
+        c4 = summary.cell(row=r, column=4, value=f"=B{r}-C{r}")
+        c4.font = Font(name=FONT_NAME, bold=True, color=ACCENT)
+        c4.number_format = '#,##0" ₽"'
+        c4.border = border
+
+    out_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "report.xlsx")
+    wb.save(out_path)
+    return out_path
+
+
+# ============ ЗАПУСК ============
+if __name__ == "__main__":
+    print("Бот запущен, жду сообщений…")
+    bot.infinity_polling()
